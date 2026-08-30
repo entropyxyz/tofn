@@ -104,11 +104,21 @@ impl ProjectivePoint {
     }
 
     /// Decode from a SEC1-encoded curve point.
+    ///
+    /// Rejects the identity (point at infinity). Nothing this type is used for - group public keys,
+    /// per-share public points, VSS commitment coefficients - is ever legitimately the identity: an
+    /// honest party reaches it only by committing to a zero scalar, which happens with negligible
+    /// probability, while a dishonest one can choose it deliberately to make a public key or a
+    /// commitment degenerate.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let encoded_point = k256::EncodedPoint::from_bytes(bytes).ok()?;
         let projective_point: Option<k256::ProjectivePoint> =
             k256::ProjectivePoint::from_encoded_point(&encoded_point).into();
-        Some(Self(projective_point?))
+        let projective_point = projective_point?;
+        if projective_point == k256::ProjectivePoint::IDENTITY {
+            return None;
+        }
+        Some(Self(projective_point))
     }
 }
 
@@ -175,6 +185,12 @@ impl<'de> Deserialize<'de> for ProjectivePoint {
             k256::ProjectivePoint::from_encoded_point(&EncodedPoint::deserialize(deserializer)?.0)
                 .into();
         match projective_pt {
+            // The identity is rejected here for the same reason as in [`ProjectivePoint::from_bytes`]:
+            // every point that arrives over the wire is a peer-supplied public key or commitment, and
+            // the identity makes those degenerate.
+            Some(x) if x == k256::ProjectivePoint::IDENTITY => Err(D::Error::custom(
+                "SEC1-encoded point is the identity, which is not a valid value here",
+            )),
             Some(x) => Ok(Self(x)),
             None => Err(D::Error::custom(
                 "SEC1-encoded point is not on curve secp256k (K-256)",

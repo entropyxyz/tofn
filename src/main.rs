@@ -87,38 +87,67 @@ pub fn main() -> anyhow::Result<()> {
 
 /// Use `alice_key` to generate `threshold` of `parties` shares, write to directory `dir`.
 fn ceygen(cli: CeygenCli) -> anyhow::Result<()> {
-    // generate a random key if none provided.
     // https://docs.rs/rand/latest/rand/rngs/struct.OsRng.html
     use rand_core::{OsRng, RngCore};
+
+    // Honour `--alice_key` when it is given. This used to be ignored: a random key was always
+    // generated, so an operator who passed an existing key silently got shares of a different key
+    // instead of an error.
+    //
+    // Note that a key passed this way is visible to every other process on the machine through the
+    // process table, and is recorded in the shell history. Prefer letting the CLI generate one.
     let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
-    let ceygen = tofn::gg20::ceygen::ceygen(cli.parties, cli.threshold, &key)?;
+    match cli.alice_key_byte_array {
+        Some(ref provided) => {
+            if provided.len() != key.len() {
+                return Err(anyhow::Error::msg(format!(
+                    "alice_key must be exactly {} bytes, got {}",
+                    key.len(),
+                    provided.len()
+                )));
+            }
+            key.copy_from_slice(provided);
+        }
+        None => OsRng.fill_bytes(&mut key),
+    }
+    let ceygen = tofn::gg20::ceygen::ceygen(cli.parties, cli.threshold, &key);
     key.zeroize();
+    let ceygen = ceygen?;
     write_ceygen_results(ceygen, cli.dir.map(PathBuf::from))?;
     Ok(())
+}
+
+/// Upper bound on the size of a bincode-encoded file read back by `sign`.
+///
+/// `bincode::DefaultOptions` imposes no limit of its own, so a length prefix in the file drives an
+/// allocation of whatever size it names. The files are written by `ceygen` above and a single share
+/// is a few kilobytes; this bound is generous for a 1000-share group and still refuses a file that
+/// claims to be gigabytes.
+const MAX_ENCODED_FILE_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Read and decode a bincode-encoded file, bounding the allocation the encoding can request.
+fn read_bincode<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = fs::read(path)
+        .map_err(|err| anyhow::Error::new(err).context(format!("cannot read {}", path.display())))?;
+    let bincode = bincode::DefaultOptions::new().with_limit(MAX_ENCODED_FILE_SIZE);
+    bincode.deserialize(&bytes).map_err(|err| {
+        anyhow::Error::new(err).context(format!("cannot decode {}", path.display()))
+    })
 }
 
 /// Read keys `key_array` from `dir` and sign message `msg_digest`.
 fn sign(cli: SignCli) -> anyhow::Result<()> {
     // read data from keygen directory
-
-    let bincode = bincode::DefaultOptions::new();
-    let v_serialized = fs::read(Path::new(&format!(
-        "{}/{}",
-        cli.dir, PARTY_SHARE_COUNTS_FILE
-    )))
-    .unwrap();
+    let dir = PathBuf::from(&cli.dir);
     let party_share_counts: PartyShareCounts<KeygenPartyId> =
-        bincode.deserialize(&v_serialized).unwrap();
+        read_bincode(&dir.join(PARTY_SHARE_COUNTS_FILE))?;
 
     let secret_key_shares: VecMap<KeygenShareId, SecretKeyShare> = cli
         .parties
         .iter()
-        .map(|index| {
-            let bincode = bincode::DefaultOptions::new();
-            let v_serialized = fs::read(Path::new(&format!("{}/{}", cli.dir, index))).unwrap();
-            bincode.deserialize(&v_serialized).unwrap()
-        })
+        .map(|index| read_bincode(&dir.join(index.to_string())))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
         .collect();
 
     // sign
@@ -179,22 +208,65 @@ fn sign(cli: SignCli) -> anyhow::Result<()> {
 }
 
 /// Write ceygen results to an output directory.
+///
+/// The share files hold each party's secret share scalar and Paillier decryption key in the clear -
+/// this CLI has no key store to encrypt them with - so the directory and the files inside it are
+/// created with owner-only permissions on Unix. Without that they inherit the process umask, which
+/// on a default configuration leaves long-lived private key material world-readable.
 fn write_ceygen_results(ceygen: Ceygen, output_dir: Option<PathBuf>) -> Result<()> {
     let path = output_dir.unwrap_or_else(|| {
         let timestamp = timestamp();
         PathBuf::from(format!("tofn_ceygen_{timestamp}"))
     });
-    std::fs::create_dir(path.clone())?;
+    create_private_dir(&path)?;
 
     // write secret key shares and party share counts to dir
     let (psce, skse) = ceygen;
-    let path_s = path.to_str().unwrap();
-    skse.into_iter().for_each(|(index, encoded_share)| {
-        std::fs::write(Path::new(&(format!("{}/{}", path_s, index))), encoded_share).unwrap();
-    });
-    std::fs::write(Path::new(&format!("{}/party_share_counts", path_s)), psce)?;
+    // Every write is checked: a failure here used to panic in the middle of the loop, leaving a
+    // directory of shares that looks complete but is not.
+    for (index, encoded_share) in skse.into_iter() {
+        write_private_file(&path.join(index.to_string()), &encoded_share)?;
+    }
+    // `party_share_counts` is public information, but it lives in the same owner-only directory.
+    fs::write(path.join(PARTY_SHARE_COUNTS_FILE), psce)?;
 
-    info!("ceygen keyshares written to: {}", path_s);
+    info!("ceygen keyshares written to: {}", path.display());
+    Ok(())
+}
+
+/// Create a directory that only its owner can enter, where the platform supports it.
+fn create_private_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        // On other platforms the directory inherits the parent's ACL; there is no portable
+        // equivalent of mode 0700 here.
+        fs::create_dir(path)?;
+    }
+    Ok(())
+}
+
+/// Write a file that only its owner can read, where the platform supports it.
+fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents)?;
+    }
     Ok(())
 }
 

@@ -77,6 +77,15 @@ pub fn sign(
         })?
         .0;
 
+    // Normalize `s` to the lower half of the group order. Both `(r, s)` and `(r, -s mod n)` verify
+    // against the same key and message, so without this the signature is malleable: anyone who sees
+    // one can produce a second, byte-different signature that verifies just as well. That breaks any
+    // consumer that treats the signature bytes as an identifier (deduplication, replay caches,
+    // transaction hashes). Verification below still accepts either form, so normalizing here does not
+    // invalidate signatures produced by earlier versions. This matches what `gg20`'s signing round
+    // already does with its own output.
+    let signature = signature.normalize_s().unwrap_or(signature);
+
     Ok(signature)
 }
 
