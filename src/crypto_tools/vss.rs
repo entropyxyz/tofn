@@ -7,7 +7,7 @@ use crate::{
     sdk::api::{TofnFatal, TofnResult},
 };
 use k256::elliptic_curve::Field;
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use tracing::error;
 use zeroize::Zeroize;
 
@@ -67,9 +67,35 @@ impl Vss {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Commit {
     coeff_commits: Vec<k256_serde::ProjectivePoint>,
+}
+
+/// A commitment with no coefficients has no secret to commit to, and
+/// [`Commit::secret_commit`] indexes the first coefficient directly. Rejecting the empty vector at
+/// the point where peer bytes enter the type keeps that indexing infallible, instead of relying on
+/// every caller to have checked the length first - one of them (`share_commit`) does not, and would
+/// silently return the identity.
+impl<'de> Deserialize<'de> for Commit {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        /// Same shape as [`Commit`], so the encoding is unchanged; this only adds the check.
+        #[derive(Deserialize)]
+        struct CommitWire {
+            coeff_commits: Vec<k256_serde::ProjectivePoint>,
+        }
+
+        let wire = CommitWire::deserialize(deserializer)?;
+        if wire.coeff_commits.is_empty() {
+            return Err(D::Error::custom("VSS commitment has no coefficients"));
+        }
+        Ok(Self {
+            coeff_commits: wire.coeff_commits,
+        })
+    }
 }
 
 impl Commit {
@@ -91,6 +117,11 @@ impl Commit {
             })
     }
 
+    /// The commitment to the shared secret, that is, to the constant coefficient.
+    ///
+    /// Every way of obtaining a `Commit` guarantees at least one coefficient: [`Vss::commit`] builds
+    /// one per coefficient of a polynomial that always has a constant term, and the [`Deserialize`]
+    /// impl above rejects an empty coefficient vector.
     pub fn secret_commit(&self) -> &k256::ProjectivePoint {
         self.coeff_commits[0].as_ref()
     }

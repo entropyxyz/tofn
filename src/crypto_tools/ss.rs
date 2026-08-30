@@ -5,8 +5,10 @@ use alloc::vec::Vec;
 
 use ecdsa::elliptic_curve::Field;
 use serde::{Deserialize, Serialize};
-// use tracing::error;
+use tracing::error;
 use zeroize::Zeroize;
+
+use crate::sdk::api::{TofnFatal, TofnResult};
 
 #[derive(Debug, Zeroize)]
 #[zeroize(drop)]
@@ -14,17 +16,27 @@ pub struct Ss {
     secret_coeffs: Vec<k256::Scalar>,
 }
 impl Ss {
-    /// Recall that a t-of-n sharing requires t+1 points of a degree t polynomial to recover the secret.
-    /// Therefore, select t-1 random coefficients, for a total of t coefficients after including Alice's key.
-    pub fn new_byok(threshold: usize, alice_key: k256::Scalar) -> Self {
+    /// Recall that a `threshold`-of-n sharing requires `threshold + 1` points of a degree-`threshold`
+    /// polynomial to recover the secret. Therefore, select `threshold` random coefficients, for a
+    /// total of `threshold + 1` coefficients after including Alice's key.
+    ///
+    /// This used to take `threshold - 1` random coefficients, producing a degree-`threshold - 1`
+    /// polynomial. That sharing was recoverable from `threshold` points rather than `threshold + 1`,
+    /// so a group one share smaller than the configured threshold could reconstruct the key - and it
+    /// underflowed and panicked on `threshold == 0`. `threshold == 0` is now rejected instead, since a
+    /// degree-zero polynomial hands the secret to every single shareholder.
+    pub fn new_byok(threshold: usize, alice_key: k256::Scalar) -> TofnResult<Self> {
+        if threshold == 0 {
+            error!("threshold must be at least 1");
+            return Err(TofnFatal);
+        }
         let secret_coeffs: Vec<k256::Scalar> = vec![alice_key]
             .into_iter()
             .chain(
-                core::iter::repeat_with(|| k256::Scalar::random(rand::thread_rng()))
-                    .take(threshold - 1),
+                core::iter::repeat_with(|| k256::Scalar::random(rand::thread_rng())).take(threshold),
             )
             .collect();
-        Self { secret_coeffs }
+        Ok(Self { secret_coeffs })
     }
 
     #[allow(dead_code)]

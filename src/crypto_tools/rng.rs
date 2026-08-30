@@ -50,6 +50,18 @@ pub(crate) fn rng_seed<K>(
     }
 
     // TODO: Use protocol domain separation: https://github.com/axelarnetwork/tofn/issues/184
+    //
+    // This is not merely cosmetic. Unlike `rng_seed_ecdsa_signing_key` below, this function takes no
+    // protocol tag, and the `tag` values in use collide across protocols: `gg20::KEYPAIR_TAG` and
+    // `multisig::KEYGEN_TAG` are both `0x00`, and `gg20::ZKSETUP_TAG` and `multisig::SIGN_TAG` are
+    // both `0x01`. A caller that reuses one `secret_recovery_key`, `party_id` and `session_nonce`
+    // across gg20 and multisig - which is what a single-mnemonic deployment does - therefore seeds
+    // both from the identical ChaCha20 stream, so recovering either derived secret yields the other.
+    //
+    // Adding a protocol tag here changes every derived Paillier keypair, ZK setup and multisig
+    // signing key, which would make existing shares unrecoverable from their mnemonic. It therefore
+    // needs a versioned derivation path and a migration, and is deliberately left out of this change
+    // rather than applied silently.
     let seed = Hmac::<Sha256>::new(secret_recovery_key.0[..].into())
         .chain(tag.to_be_bytes())
         .chain(party_id.to_bytes())

@@ -187,8 +187,13 @@ fn to_vec(bigint: &BigNumber) -> Vec<u8> {
     bigint.to_bytes()
 }
 
-/// pad `v` with leading zero bytes until it has length 32
-/// panics if `v.len()` exceeds 32
+/// Pad `v` with leading zero bytes until it has length 32.
+///
+/// `v` is a big-endian integer. Callers reduce modulo the secp256k1 group order first, so a value
+/// longer than 32 bytes should be unreachable; the branch below exists so that a violated assumption
+/// does not become a wrong scalar. It keeps the 32 *least* significant bytes: the previous version
+/// took `v[..32]`, the *most* significant ones, which discards the low-order bytes and yields a value
+/// unrelated to `v` rather than `v mod 2^256`.
 fn pad32(v: Vec<u8>) -> Vec<u8> {
     debug_assert!(v.len() <= 32);
 
@@ -197,7 +202,7 @@ fn pad32(v: Vec<u8>) -> Vec<u8> {
     }
 
     if v.len() > 32 {
-        return v[..32].to_vec();
+        return v[v.len() - 32..].to_vec();
     }
 
     let mut v_pad = vec![0; 32];
